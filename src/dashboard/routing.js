@@ -358,53 +358,34 @@ module.exports = async function(client, con, app) {
     });
 
     app.post('/backend/create/report', backend.checkAuth, async function(req, res) {
-        let userid = await client.utils.sanitize(req.body.userid);
-        let reason = await client.utils.sanitize(req.body.reason);
-        let proof = await client.utils.sanitize(req.body.proof);
+        const { reportEmbed, SNOWFLAKE } = require('../program/report-delivery');
+        try {
+            const userid = String(req.body.userid || '').replace(/[^0-9]/g, '');
+            const reason = await client.utils.sanitize(String(req.body.reason || '').trim());
+            const proof = await client.utils.sanitize(String(req.body.proof || '').trim());
+            if (!reason || !proof) return res.redirect('/report');
+            if (!SNOWFLAKE.test(userid)) return res.send(`Input: ${userid || 'nothing'} is not a valid Discord user ID. It should look like: \`123456789876543210\` so make sure your not including any text, spaces, or colons (:). If you are reporting multiple people, you need to make multiple reports.`);
 
-        let reporter = await client.users.fetch(req.session.passport.user.id)
+            const reporter = await client.users.fetch(req.session.passport.user.id);
+            const user = await client.users.fetch(userid).catch(() => null);
+            if (!user) return res.send('The user you reported could not be found. Check the ID and try again.');
 
-        if(isNaN(userid)) return res.send(`Input: ${userid} is not a valid number. It should look like: \`123456789876543210\` so make sure your not including any text, spaces, or colons (:). If you are reporting multiple people, you need to make multiple reports.`).catch(e => {});
-        let user = await client.users.fetch(userid)
-        if(!user) return res.redirect('/report');
+            const row = await new Promise((ok, fail) => con.query('INSERT INTO reports (status, userid, reason, proof, reportedby) VALUES (0, ?, ?, ?, ?)', [userid, reason, proof, reporter.id], (err, r) => (err ? fail(err) : ok(r))));
+            const buttons = new client.discord.MessageActionRow()
+                .addComponents(new client.discord.MessageButton().setCustomId('acceptReport').setLabel('Accept').setStyle('SUCCESS'))
+                .addComponents(new client.discord.MessageButton().setCustomId('denyReport').setLabel('Deny').setStyle('DANGER'))
+                .addComponents(new client.discord.MessageButton().setCustomId('updateReviewing').setLabel('Start Reviewing').setStyle('SECONDARY'));
+            const embed = reportEmbed(client, { reporter, user, reason, proof, id: row.insertId });
 
-        await con.query(`INSERT INTO reports (status, userid, reason, proof, reportedby) VALUES (0, "${userid}", "${reason}", "${proof}", "${reporter.id}")`, async (err, row) => {
-            if(err) throw err;
-            let reportConfirmEmbed = new client.discord.MessageEmbed()
-            .setColor(client.config.themeColor)
-            .setTitle("Confirm Report")
-            .setThumbnail(client.user.avatarURL({ dynamic: true }))
-            .addFields(
-                { name: "__Reporter Info__", value: `**User Tag:** ||${reporter.tag}||\n**User ID:** [\`${reporter.id}\`](https://discord.com/users/${reporter.id})`, inline: true },
-                { name: "__Defendant Info__", value: `**User Tag:** ||${user.tag}||\n**User ID:** [\`${user.id}\`](https://discord.com/users/${user.id})`, inline: true },
-                { name: "Reason for Report", value: `\`\`\`${reason}\`\`\``, inline: false },
-                { name: "Provided Evidence", value: `${proof.replaceAll(" ", " \n")}`, inline: false },
-            )
-            .setFooter({ text: `Report ID: ${row.insertId}`, iconURL: client.user.avatarURL({ dynamic: true }) });
-    
-            let buttons = new client.discord.MessageActionRow()
-            .addComponents(
-                new client.discord.MessageButton()
-                    .setCustomId('acceptReport')
-                    .setLabel(`Accept`)
-                    .setStyle('SUCCESS')
-            )
-            .addComponents(
-                new client.discord.MessageButton()
-                    .setCustomId('denyReport')
-                    .setLabel(`Deny`)
-                    .setStyle('DANGER')
-            )
-            .addComponents(
-                new client.discord.MessageButton()
-                    .setCustomId('updateReviewing')
-                    .setLabel(`Start Reviewing`)
-                    .setStyle('SECONDARY')
-            )
-    
-            await backend.post(client, reportConfirmEmbed, buttons, 'report').catch(e => {});
+            // The report is saved either way. A failed post is retried once, then logged so it can be found and posted by hand.
+            await backend.post(client, embed, buttons, 'report')
+                .catch(() => new Promise(r => setTimeout(r, 3000)).then(() => backend.post(client, embed, buttons, 'report')))
+                .catch(e => console.error(`[report] Report ${row.insertId} was saved but could not be posted to the report log:`, e.message));
             res.redirect('/');
-        });
+        } catch (e) {
+            console.error('[report] Website report failed:', e.message);
+            if (!res.headersSent) res.status(500).send('Something went wrong while saving your report. Please go back and try again.');
+        }
     });
 
     app.post('/backend/create/appeal', backend.checkAuth, async function(req, res, next) {
@@ -436,7 +417,10 @@ module.exports = async function(client, con, app) {
                 new client.discord.MessageButton().setCustomId('denyAppeal').setLabel('Deny').setStyle('DANGER')
             );
     
-            await backend.post(client, appealEmbed, buttons, 'appeal').catch(e => {});
+            // The appeal is saved either way. A failed post is retried once, then logged so it can be found and posted by hand.
+            await backend.post(client, appealEmbed, buttons, 'appeal')
+                .catch(() => new Promise(r => setTimeout(r, 3000)).then(() => backend.post(client, appealEmbed, buttons, 'appeal')))
+                .catch(e => console.error(`[appeal] Appeal ${insertId} was saved but could not be posted to the appeal log:`, e.message));
             return res.redirect(303, `/appeals/${insertId}?submitted=1`);
         } catch (error) {
             return next(error);
